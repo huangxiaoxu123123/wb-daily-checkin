@@ -19,7 +19,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 执行签到 + 派猫猫旅行
+      - name: 执行签到 + 派猫猫旅行 + 邮件通知
         env:
           WORKBUDDY_REFRESH_TOKEN: ${{ secrets.WORKBUDDY_REFRESH_TOKEN }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
         run: python daily_checkin.py
