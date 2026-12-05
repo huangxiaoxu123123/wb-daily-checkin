@@ -3,10 +3,14 @@
 """WorkBuddy 云端每日签到（GitHub Actions 用，自包含·纯标准库）
 
 从环境变量 WORKBUDDY_REFRESH_TOKEN 读长效令牌 -> 换新 accessToken -> 签到 + 派猫猫旅行。
-不读任何本地文件，不含任何硬编码凭证，输出脱敏。
-增强诊断：令牌失效时直接打印原因和解决步骤；令牌临期提前预警。
+跑完把结果通过 163 邮箱 SMTP 发到 15347332596@163.com（电脑关机也能收到）。
+令牌临期（<=7 天）或失效时，邮件里会写明处理办法。
+不读任何本地文件，不含任何硬编码令牌，输出脱敏。
 """
 import base64, datetime, json, os, re, sys, urllib.request, urllib.error
+import smtplib
+from email.mime.text import MIMEText
+from email.header import Header
 
 REFRESH_URL = "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
 CHECKIN_STATUS = "/v2/billing/meter/checkin-activity-status"
@@ -15,13 +19,37 @@ TRAVEL_STATUS = "/activity/growth/buddy/travel/status"
 TRAVEL_CLAIM = "/activity/growth/buddy/travel/claim"
 TRAVEL_DEPART = "/activity/growth/buddy/travel/depart"
 
-# 失效时的指引（出现 revoked / invalid_grant 时打印）
+# 邮件配置（发件和收件都是同一个 163 邮箱，授权码从 Secret 读）
+MAIL_HOST = "smtp.163.com"
+MAIL_PORT = 465
+MAIL_USER = "15347332596@163.com"
+MAIL_TO = "15347332596@163.com"
+
 REVOKED_HINT = (
     "【令牌已失效·不用慌】原因几乎都是：你重新登录了 WorkBuddy 客户端，"
     "新登录会作废旧令牌（平台安全机制）。\n"
     "  解决办法：让 WorkBuddy 重新导出一次新令牌 → 更新本仓库 "
     "Settings → Secrets → actions → WORKBUDDY_REFRESH_TOKEN 的值 → 手动重跑本工作流。"
 )
+
+
+def mail(subject, body):
+    """发结果邮件。没配授权码时只打印到日志，不影响签到本身的退出码。"""
+    pwd = os.environ.get("MAIL_PASSWORD", "").strip()
+    if not pwd:
+        print("【邮件未配置】未设置 MAIL_PASSWORD Secret，结果仅输出到日志")
+        return
+    try:
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["From"] = MAIL_USER
+        msg["To"] = MAIL_TO
+        msg["Subject"] = Header(subject, "utf-8")
+        with smtplib.SMTP_SSL(MAIL_HOST, MAIL_PORT, timeout=20) as s:
+            s.login(MAIL_USER, pwd)
+            s.sendmail(MAIL_USER, [MAIL_TO], msg.as_string())
+        print("【邮件已发送】" + subject)
+    except Exception as e:
+        print("【邮件发送失败】%s" % e)
 
 
 def api(domain, token, path, method="POST", payload=None):
@@ -64,8 +92,8 @@ def renew(rt):
     req.add_header("X-Refresh-Token", rt)
     req.add_header("X-Auth-Refresh-Source", "plugin")
     req.add_header("X-Domain", "copilot.tencent.com")
+
     def parse_msg(obj, raw):
-        """从响应体提取 msg，并判断是否属于令牌失效。失效则抛出友好提示。"""
         msg = str(obj.get("msg", "")) if isinstance(obj, dict) else raw
         low = msg.lower()
         if "revoked" in low or "invalid_grant" in low or "invalid grant" in low:
@@ -146,27 +174,48 @@ def travel(domain, token):
     return "；".join(out) or "无操作"
 
 
-def main():
+def run():
+    """返回 (结果行列表, 令牌临期提示 或 None)。"""
+    lines = []
     rt = os.environ.get("WORKBUDDY_REFRESH_TOKEN", "").strip()
     if not rt:
         raise RuntimeError("【缺少密钥】没有读到 WORKBUDDY_REFRESH_TOKEN，"
                            "请在仓库 Settings → Secrets → actions 里添加该 Secret。")
     exp_str, days = token_exp_info(rt)
+    warn = None
     if exp_str:
-        print("令牌有效期至 %s（剩余 %d 天）" % (exp_str, days))
+        lines.append("令牌有效期至 %s（剩余 %d 天）" % (exp_str, days))
         if days <= 7:
-            print("【临期预警】令牌 7 天内到期，请尽快重新导出并更新 Secret。")
+            warn = "【令牌临期】7 天内到期，请尽快重新登录 WorkBuddy 让助手导出新令牌并更新 Secret。"
+            lines.append(warn)
     at = renew(rt)
     domain = domain_of(at)
-    print("令牌续期成功，域名：%s" % domain)
-    print(checkin(domain, at))
-    print(travel(domain, at))
-    print("DONE")
+    lines.append("令牌续期成功，域名：%s" % domain)
+    lines.append(checkin(domain, at))
+    lines.append(travel(domain, at))
+    lines.append("DONE")
+    return lines, warn
 
 
 if __name__ == "__main__":
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines, warn = [], None
+    failed = False
     try:
-        main()
+        lines, warn = run()
     except Exception as e:
-        print("ERROR: %s" % e)
+        failed = True
+        lines.append("ERROR: %s" % e)
+    for line in lines:
+        print(line)
+
+    if warn:
+        subject = "【令牌临期】Buddy 加油站签到 %s" % now
+    elif failed:
+        subject = "【签到失败·需处理】Buddy 加油站 %s" % now
+    else:
+        subject = "【签到成功】Buddy 加油站 %s" % now
+    mail(subject, "\n".join(lines) + "\n\n—— GitHub Actions 自动发送")
+
+    if failed:
         sys.exit(1)
